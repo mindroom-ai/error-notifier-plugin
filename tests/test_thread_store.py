@@ -20,7 +20,7 @@ class Clock:
         return self.now
 
 
-def test_thread_store_persists_replaces_prunes_and_tolerates_corrupt_json(
+async def test_thread_store_persists_replaces_prunes_and_tolerates_corrupt_json(
     tmp_path: Path,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
@@ -33,9 +33,9 @@ def test_thread_store_persists_replaces_prunes_and_tolerates_corrupt_json(
     fp1 = ErrorFingerprint("mindroom.a", "e1")
     fp2 = ErrorFingerprint("mindroom.a", "e2")
     fp3 = ErrorFingerprint("mindroom.a", "e3")
-    store.record("!ops:localhost", fp1, "$1", "err1", "2026-05-20T01:00:00+00:00")
-    store.record("!ops:localhost", fp2, "$2", "err2", "2026-05-20T02:00:00+00:00")
-    store.record("!ops:localhost", fp3, "$3", "err3", "2026-05-20T03:00:00+00:00")
+    await store.record("!ops:localhost", fp1, "$1", "err1", "2026-05-20T01:00:00+00:00")
+    await store.record("!ops:localhost", fp2, "$2", "err2", "2026-05-20T02:00:00+00:00")
+    await store.record("!ops:localhost", fp3, "$3", "err3", "2026-05-20T03:00:00+00:00")
 
     reloaded = ThreadStore(tmp_path, max_per_room=2)
     assert reloaded.get("!ops:localhost", fp1) is None
@@ -43,7 +43,7 @@ def test_thread_store_persists_replaces_prunes_and_tolerates_corrupt_json(
     assert reloaded.get("!ops:localhost", fp3) is not None
 
     # Recording a new root replaces the previous thread id on disk.
-    reloaded.record("!ops:localhost", fp2, "$2-reopened", "err2b", "2026-05-20T04:00:00+00:00")
+    await reloaded.record("!ops:localhost", fp2, "$2-reopened", "err2b", "2026-05-20T04:00:00+00:00")
     replaced = ThreadStore(tmp_path, max_per_room=2).get("!ops:localhost", fp2)
     assert replaced is not None and replaced.thread_id == "$2-reopened"
 
@@ -56,13 +56,13 @@ def test_thread_store_persists_replaces_prunes_and_tolerates_corrupt_json(
     assert "skipped 1 corrupt" in caplog.text
 
 
-def test_thread_store_from_context_handles_missing_and_raising_state_root(
+async def test_thread_store_from_context_handles_missing_and_raising_state_root(
     tmp_path: Path,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     in_mem = ThreadStore.from_context(SimpleNamespace())
     fp = ErrorFingerprint("mindroom.a", "e1")
-    in_mem.record("!ops:localhost", fp, "$1", None, "2026-05-20T01:00:00+00:00")
+    await in_mem.record("!ops:localhost", fp, "$1", None, "2026-05-20T01:00:00+00:00")
     assert in_mem.get("!ops:localhost", fp) is not None
 
     class _BrokenCtx:
@@ -75,7 +75,7 @@ def test_thread_store_from_context_handles_missing_and_raising_state_root(
     assert "failed to read ctx.state_root" in caplog.text
 
     persisted = ThreadStore.from_context(SimpleNamespace(state_root=tmp_path))
-    persisted.record("!ops:localhost", fp, "$2", "boom", "2026-05-20T01:00:00+00:00")
+    await persisted.record("!ops:localhost", fp, "$2", "boom", "2026-05-20T01:00:00+00:00")
     assert (tmp_path / "open_threads.json").exists()
 
 

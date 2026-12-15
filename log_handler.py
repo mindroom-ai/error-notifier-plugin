@@ -14,7 +14,7 @@ from collections.abc import Callable
 from contextvars import ContextVar
 from datetime import UTC, datetime
 from types import TracebackType
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import structlog
 from mindroom.plugin_api import redact_sensitive_text
@@ -23,6 +23,9 @@ from mindroom.redaction import redact_log_event
 from .formatter import traceback_summary
 from .models import ObservedError
 from .rules import FEEDBACK_LOOP_LOGGER_PREFIX
+
+if TYPE_CHECKING:
+    from .thread_store import ThreadStore
 
 HANDLER_NAME = "mindroom-error-notifier"
 _MAX_EXCEPTION_CHARS = 8192
@@ -49,9 +52,8 @@ _ExcInfo = tuple[type[BaseException], BaseException, TracebackType | None]
 class ErrorLogHandler(logging.Handler):
     """Pass each ERROR record to a callback as a redacted `ObservedError`; never raise into the caller.
 
-    The handler also keeps what the plugin learned at `bot:ready` (the service hook context, the plugin settings,
-    the event loop, and the in-send `ContextVar`), because a plugin hot reload imports fresh modules without
-    firing `bot:ready` again.
+    The handler hands over the service hook context, settings, event loop, in-send `ContextVar`, and thread store,
+    because a plugin hot reload imports fresh modules without firing `bot:ready` again.
     """
 
     def __init__(self, callback: Callable[[ObservedError], None]) -> None:
@@ -62,6 +64,7 @@ class ErrorLogHandler(logging.Handler):
         self.raw_settings: dict[str, Any] = {}
         self.loop: asyncio.AbstractEventLoop | None = None
         self.sending: ContextVar[bool] = _SENDING_ALERT
+        self.thread_store: ThreadStore | None = None
 
     def emit(self, record: logging.LogRecord) -> None:
         """Convert and hand over one record."""
@@ -85,6 +88,7 @@ def install_error_log_handler(callback: Callable[[ObservedError], None]) -> Erro
                 handler.loop = getattr(previous, "loop", None)
             if isinstance(getattr(previous, "sending", None), ContextVar):
                 handler.sending = previous.sending
+            handler.thread_store = getattr(previous, "thread_store", None)
             root.removeHandler(previous)
     root.addHandler(handler)
     return handler

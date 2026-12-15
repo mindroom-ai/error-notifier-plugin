@@ -3,14 +3,20 @@
 
 from __future__ import annotations
 
+import asyncio
 import importlib.util
 import json
 import logging
+import os
 import sys
-from collections.abc import Awaitable, Callable
+import threading
+from collections.abc import Awaitable, Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+
+import pytest
 
 PLUGIN_ROOT = Path(__file__).resolve().parents[1]
 PACKAGE_NAME = "error_notifier_test_import"
@@ -125,3 +131,28 @@ class FakeHookContext:
         if self.send_result == "$event":
             return f"$event-{len(self.sent)}"
         return self.send_result
+
+
+@contextmanager
+def stall_next_fsync(monkeypatch: pytest.MonkeyPatch) -> Iterator[tuple[asyncio.Event, threading.Event]]:
+    loop = asyncio.get_running_loop()
+    started, release = asyncio.Event(), threading.Event()
+    original = os.fsync
+    first = True
+
+    def _fsync(fd: int) -> None:
+        nonlocal first
+        if first:
+            first = False
+            loop.call_soon_threadsafe(started.set)
+            # Fail boundedly even on the buggy implementation, where the loop cannot release fsync.
+            release.wait(timeout=3)
+            release.set()
+        original(fd)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "fsync", _fsync)
+        try:
+            yield started, release
+        finally:
+            release.set()

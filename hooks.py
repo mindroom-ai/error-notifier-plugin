@@ -32,7 +32,7 @@ def _observer(observed: ObservedError) -> None:
 
 
 def _start(ctx: object, raw_settings: dict[str, object]) -> ErrorNotifierWorker:
-    worker = start_worker(ctx, settings_from_mapping(raw_settings))
+    worker = start_worker(ctx, settings_from_mapping(raw_settings), handler=_handler)
     buffered = len(_buffer)
     while _buffer:
         worker.submit(_buffer.popleft())

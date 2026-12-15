@@ -6,11 +6,13 @@ from __future__ import annotations
 import asyncio
 import importlib
 import logging
+from pathlib import Path
 
 import pytest
-from conftest import FakeHookContext, remove_installed_handlers
+from conftest import FakeHookContext, remove_installed_handlers, stall_next_fsync
 from error_notifier_test_import import hooks
 from error_notifier_test_import import log_handler as log_handler_module
+from error_notifier_test_import import thread_store as thread_store_module
 from error_notifier_test_import import worker as worker_module
 from error_notifier_test_import.log_handler import HANDLER_NAME
 from error_notifier_test_import.models import NotifierSettings, ObservedError
@@ -109,6 +111,57 @@ async def test_alerts_and_in_send_suppression_survive_a_plugin_hot_reload() -> N
         if old_worker is not None:
             old_worker.cancel()
             await old_worker.wait_closed()
+        worker = worker_module.current_worker()
+        worker_module.cancel_worker()
+        if worker is not None:
+            await worker.wait_closed()
+        remove_installed_handlers()
+
+
+@pytest.mark.asyncio
+async def test_hot_reload_during_save_uses_accepted_state_and_preserves_disk_order(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    worker_module.cancel_worker()
+    sent_after_reload = asyncio.Event()
+
+    async def _send(_room: str) -> None:
+        if ctx.sent:
+            sent_after_reload.set()
+
+    ctx = FakeHookContext(
+        state_root=tmp_path, settings={"ops_room": "!ops:localhost", "extra_events": ["reload_probe"]}, on_send=_send
+    )
+    module = importlib.reload(hooks)
+    await module.handle_bot_ready(ctx)
+    old_worker = worker_module.current_worker()
+    assert old_worker is not None
+    probe = logging.getLogger("mindroom.orchestrator")
+    try:
+        with stall_next_fsync(monkeypatch) as (started, release):
+            probe.error({"event": "reload_probe", "error": "before reload"})
+            await asyncio.wait_for(started.wait(), timeout=2)
+            _cancel_module_tasks((worker_module,))  # The loader does not await cancelled tasks.
+            importlib.reload(thread_store_module)
+            importlib.reload(log_handler_module)
+            importlib.reload(worker_module)
+            importlib.reload(hooks)
+            probe.error({"event": "reload_probe", "error": "after reload"})
+            await asyncio.wait_for(sent_after_reload.wait(), timeout=2)
+            resumed = worker_module.current_worker()
+            assert resumed is not None
+            assert [msg["thread_id"] for msg in ctx.sent] == [None, "$event-1"]
+            assert not (tmp_path / "open_threads.json").exists()
+            release.set()
+            await asyncio.wait_for(resumed.queue.join(), timeout=2)
+            await old_worker.wait_closed()
+
+        record = ObservedError(logger=probe.name, level="error", event="reload_probe", timestamp=None)
+        entry = thread_store_module.ThreadStore(tmp_path).get("!ops:localhost", record.fingerprint)
+        assert entry is not None and (entry.thread_id, entry.last_error) == ("$event-1", "after reload")
+    finally:
+        old_worker.cancel()
+        await old_worker.wait_closed()
         worker = worker_module.current_worker()
         worker_module.cancel_worker()
         if worker is not None:
