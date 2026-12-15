@@ -480,7 +480,7 @@ def start_worker(
     global _worker
     if _worker is None:
         previous = handler.worker if handler is not None else None
-        previous_store = previous._thread_store if previous is not None else None
+        previous_store = previous._thread_store if previous is not None and previous._ctx is ctx else None
         _worker = ErrorNotifierWorker(ctx, settings, deps=deps, previous_store=previous_store)
     else:
         _worker.update_settings(settings)

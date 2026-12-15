@@ -45,31 +45,11 @@ type _Rooms = dict[str, dict[str, OpenThread]]
 
 @dataclass(slots=True)
 class _StoredThreads:
-    """Loop-owned room state and save order, shared across worker generations."""
+    """Loop-owned data shared across worker generations, not the code that saves it."""
 
     path: Path | None
     rooms: _Rooms = field(default_factory=dict)
     pending: asyncio.Future[None] | None = None
-
-    async def persist(self) -> None:
-        if self.path is None:
-            return
-        # The maps are detached; their OpenThread values are immutable.
-        snapshot = {room_id: entries.copy() for room_id, entries in self.rooms.items()}
-        loop = asyncio.get_running_loop()
-        previous = self.pending
-        self.pending = saved = loop.create_future()
-        try:
-            # Every accepted snapshot gets its turn, even if its caller is cancelled while queued.
-            try:
-                if previous is not None:
-                    await await_completion(previous)
-            finally:
-                await await_completion(loop.run_in_executor(None, _write_snapshot, self.path, snapshot))
-        finally:
-            saved.set_result(None)
-            if self.pending is saved:
-                self.pending = None
 
 
 async def await_completion[T](future: asyncio.Future[T]) -> T:
@@ -95,33 +75,33 @@ class ThreadStore:
         *,
         max_per_room: int = MAX_THREADS_PER_ROOM,
         clock: Callable[[], float] = time.monotonic,
-        previous: ThreadStore | None = None,
     ) -> None:
         path = None if state_root is None else state_root / OPEN_THREADS_FILENAME
         self._max_per_room = max(1, max_per_room)
         self._clock = clock
         self._correlations: dict[tuple[str, str], CorrelationEntry] = {}
         self._cascade_emits: dict[tuple[str, ErrorFingerprint], float] = {}
-        if path is not None and previous is not None and path == previous._stored.path:
-            # Disk may still be behind accepted deliveries from the replaced worker.
-            self._stored = previous._stored
-        else:
-            self._stored = _StoredThreads(path)
-            if path is not None:
-                self._load(path)
+        self._stored = _StoredThreads(path)
+        if path is not None:
+            self._load(path)
 
     @classmethod
     def from_context(
         cls, ctx: object, *, clock: Callable[[], float] = time.monotonic, previous: ThreadStore | None = None
     ) -> ThreadStore:
-        """Build a store using `ctx.state_root` when available, else in-memory."""
+        """Reuse the same context's persistent state, or resolve its state root with an in-memory fallback."""
+        if previous is not None and previous._stored.path is not None:
+            # Do not re-access the filesystem through ctx.state_root or load a potentially stale snapshot.
+            store = cls(clock=clock)
+            store._stored = previous._stored
+            return store
         try:
             raw = getattr(ctx, "state_root", None)
         except Exception as exc:
             _WARNING_LOGGER.warning("error-notifier failed to read ctx.state_root: %s", exc)
             raw = None
         root = raw if isinstance(raw, Path) else (Path(raw) if isinstance(raw, str) and raw.strip() else None)
-        return cls(root, clock=clock, previous=previous)
+        return cls(root, clock=clock)
 
     def get(self, room_id: str, fingerprint: ErrorFingerprint) -> OpenThread | None:
         """Return the open thread recorded for `(room_id, fingerprint)`, if any."""
@@ -142,7 +122,7 @@ class ThreadStore:
         entry = OpenThread(thread_id, last_error, last_seen_at)
         room_map[key] = entry
         self._prune_room(room_map)
-        await self._stored.persist()
+        await self._persist()
         return entry
 
     def record_correlation(
@@ -208,6 +188,27 @@ class ThreadStore:
         oldest = sorted(enumerate(room_map.items()), key=lambda item: (item[1][1].last_seen_at, item[0]))[:excess]
         for _, (fp_key, _) in oldest:
             room_map.pop(fp_key, None)
+
+    async def _persist(self) -> None:
+        stored = self._stored
+        if (path := stored.path) is None:
+            return
+        # The maps are detached; their OpenThread values are immutable.
+        snapshot = {room_id: entries.copy() for room_id, entries in stored.rooms.items()}
+        loop = asyncio.get_running_loop()
+        previous = stored.pending
+        stored.pending = saved = loop.create_future()
+        try:
+            # Every accepted snapshot gets its turn, even if its caller is cancelled while queued.
+            try:
+                if previous is not None:
+                    await await_completion(previous)
+            finally:
+                await await_completion(loop.run_in_executor(None, _write_snapshot, path, snapshot))
+        finally:
+            saved.set_result(None)
+            if stored.pending is saved:
+                stored.pending = None
 
     def _load(self, path: Path) -> None:
         if not path.exists():

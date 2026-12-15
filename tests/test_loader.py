@@ -8,6 +8,7 @@ import importlib
 import logging
 import sys
 from pathlib import Path
+from types import ModuleType
 
 import pytest
 from conftest import FakeHookContext, remove_installed_handlers, stall_next_fsync
@@ -27,6 +28,16 @@ from mindroom.tool_system.plugins import _cancel_module_tasks
 @pytest.fixture(autouse=True)
 def _isolate_process_closers(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(runtime_shutdown, "_PROCESS_SHUTDOWN_CLOSERS", [])
+
+
+def _reload_notifier(monkeypatch: pytest.MonkeyPatch) -> tuple[ModuleType, ModuleType]:
+    # Like MindRoom, install fresh module objects rather than re-executing the old globals.
+    for replaced in (hooks, worker_module, log_handler_module, thread_store_module):
+        package_name, _, attr = replaced.__name__.rpartition(".")
+        monkeypatch.delattr(sys.modules[package_name], attr)
+        monkeypatch.delitem(sys.modules, replaced.__name__)
+    importlib.import_module(hooks.__name__)
+    return importlib.import_module(worker_module.__name__), importlib.import_module(thread_store_module.__name__)
 
 
 def test_importing_hooks_buffers_errors_until_the_worker_starts() -> None:
@@ -126,11 +137,20 @@ async def test_alerts_and_in_send_suppression_survive_a_plugin_hot_reload() -> N
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("state_root_raises", [False, True], ids=["fresh-writer", "unavailable-state-root"])
 async def test_hot_reload_during_save_uses_accepted_state_and_preserves_disk_order(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, state_root_raises: bool
 ) -> None:
     worker_module.cancel_worker()
     sent_after_reload = asyncio.Event()
+    state_root_reads = 0
+
+    def _state_root(_ctx: FakeHookContext) -> Path:
+        nonlocal state_root_reads
+        state_root_reads += 1
+        if state_root_raises and state_root_reads > 1:
+            raise OSError("synthetic state directory failure")
+        return tmp_path
 
     async def _send(_room: str) -> None:
         if ctx.sent:
@@ -139,40 +159,56 @@ async def test_hot_reload_during_save_uses_accepted_state_and_preserves_disk_ord
     ctx = FakeHookContext(
         state_root=tmp_path, settings={"ops_room": "!ops:localhost", "extra_events": ["reload_probe"]}, on_send=_send
     )
+    monkeypatch.setattr(FakeHookContext, "state_root", property(_state_root))
     module = importlib.reload(hooks)
     await module.handle_bot_ready(ctx)
     old_worker = worker_module.current_worker()
     assert old_worker is not None
     probe = logging.getLogger("mindroom.orchestrator")
+    record = ObservedError(logger=probe.name, level="error", event="reload_probe", timestamp=None)
+    room = "!ops:localhost"
+    fresh_worker = None
+    previous_errors: list[str | None] = []
     try:
         with stall_next_fsync(monkeypatch) as (started, release):
             probe.error({"event": "reload_probe", "error": "before reload"})
             await asyncio.wait_for(started.wait(), timeout=2)
             _cancel_module_tasks((worker_module,))  # The loader does not await cancelled tasks.
-            importlib.reload(thread_store_module)
-            importlib.reload(log_handler_module)
-            importlib.reload(worker_module)
-            importlib.reload(hooks)
+            fresh_worker, fresh_store = _reload_notifier(monkeypatch)
+            write_snapshot = fresh_store._write_snapshot
+
+            def _write(path: Path, snapshot: object) -> None:
+                entry = fresh_store.ThreadStore(tmp_path).get(room, record.fingerprint)
+                previous_errors.append(entry.last_error if entry is not None else None)
+                write_snapshot(path, snapshot)
+
+            monkeypatch.setattr(fresh_store, "_write_snapshot", _write)
             probe.error({"event": "reload_probe", "error": "after reload"})
             await asyncio.wait_for(sent_after_reload.wait(), timeout=2)
-            resumed = worker_module.current_worker()
+            resumed = fresh_worker.current_worker()
             assert resumed is not None
             assert [msg["thread_id"] for msg in ctx.sent] == [None, "$event-1"]
-            assert not (tmp_path / "open_threads.json").exists()
-            release.set()
-            await asyncio.wait_for(resumed.queue.join(), timeout=2)
-            await old_worker.wait_closed()
+            shutdown = asyncio.create_task(runtime_shutdown.run_process_shutdown_closers())
+            try:
+                await asyncio.sleep(0)
+                assert not shutdown.done()
+                assert not release.is_set() and not (tmp_path / "open_threads.json").exists()
+            finally:
+                release.set()
+                await asyncio.wait_for(shutdown, timeout=2)
 
-        record = ObservedError(logger=probe.name, level="error", event="reload_probe", timestamp=None)
-        entry = thread_store_module.ThreadStore(tmp_path).get("!ops:localhost", record.fingerprint)
+        assert previous_errors == ["before reload"], "the fresh writer must run after the predecessor replaces the file"
+        assert state_root_reads == 1
+        entry = fresh_store.ThreadStore(tmp_path).get(room, record.fingerprint)
         assert entry is not None and (entry.thread_id, entry.last_error) == ("$event-1", "after reload")
     finally:
-        old_worker.cancel()
-        await old_worker.wait_closed()
-        worker = worker_module.current_worker()
         worker_module.cancel_worker()
-        if worker is not None:
-            await worker.wait_closed()
+        await old_worker.wait_closed()
+        if fresh_worker is not None:
+            worker = fresh_worker.current_worker()
+            fresh_worker.cancel_worker()
+            if worker is not None:
+                await worker.wait_closed()
         remove_installed_handlers()
 
 
@@ -191,13 +227,7 @@ async def test_process_shutdown_drains_save_from_reloaded_plugin(
     _cancel_module_tasks((worker_module,))
     await old.wait_closed()
 
-    # Use fresh module globals so the registered closer cannot just look up the original generation's worker.
-    for replaced in (hooks, worker_module, log_handler_module):
-        package_name, _, attr = replaced.__name__.rpartition(".")
-        monkeypatch.delattr(sys.modules[package_name], attr)
-        monkeypatch.delitem(sys.modules, replaced.__name__)
-    importlib.import_module(hooks.__name__)
-    fresh_worker = importlib.import_module(worker_module.__name__)
+    fresh_worker, _ = _reload_notifier(monkeypatch)
     path = tmp_path / thread_store_module.OPEN_THREADS_FILENAME
     try:
         with stall_next_fsync(monkeypatch) as (started, release):
