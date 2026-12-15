@@ -10,6 +10,7 @@ import os
 import tempfile
 import time
 from collections.abc import Callable
+from concurrent.futures import Future
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -204,7 +205,24 @@ class ThreadStore:
                 if previous is not None:
                     await await_completion(previous)
             finally:
-                await await_completion(loop.run_in_executor(None, _write_snapshot, path, snapshot))
+                # ThreadPoolExecutor can enqueue the callable and then fail to start a thread.
+                admitted: Future[bool] = Future()
+
+                def _write_if_admitted() -> None:
+                    if admitted.result():
+                        _write_snapshot(path, snapshot)
+
+                writing = None
+                try:
+                    writing = loop.run_in_executor(None, _write_if_admitted)
+                except RuntimeError:
+                    _WARNING_LOGGER.warning(
+                        "error-notifier failed to persist open threads: executor submission rejected"
+                    )
+                finally:
+                    admitted.set_result(writing is not None)
+                if writing is not None:
+                    await await_completion(writing)
         finally:
             saved.set_result(None)
             if stored.pending is saved:

@@ -7,6 +7,9 @@ import asyncio
 import json
 import logging
 import os
+from collections.abc import Callable
+from concurrent.futures import Executor
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -195,6 +198,71 @@ async def test_save_failure_keeps_old_file_and_recovers_without_redelivery(
     recovered = ThreadStore(tmp_path).get("!ops:localhost", other.fingerprint)
     assert recovered is not None and recovered.thread_id == "$event-2"
     assert len(ctx.sent) == 3
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("retry", [False, True], ids=["consumer", "retry"])
+async def test_executor_rejection_after_delivery(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, *, retry: bool
+) -> None:
+    ctx = _ctx(state_root=tmp_path)
+    ctx.send_result = None if retry else "$event"
+    first, second = _record(), _record(event="later_probe")
+    path = tmp_path / "open_threads.json"
+    release_retry = asyncio.Event()
+
+    async def _sleep(_seconds: float) -> None:
+        await release_retry.wait()
+
+    loop = asyncio.get_running_loop()
+    run_in_executor = loop.run_in_executor
+    rejected: list[Callable[[], None]] = []
+
+    def _submit(executor: Executor | None, call: Callable[..., None], *args: object) -> asyncio.Future[None]:
+        if not rejected:
+            rejected.append(partial(call, *args))
+            msg = "synthetic executor rejection"
+            raise RuntimeError(msg)
+        return run_in_executor(executor, call, *args)
+
+    monkeypatch.setattr(loop, "run_in_executor", _submit)
+    worker = ErrorNotifierWorker(
+        ctx, NotifierSettings(extra_events=(first.event, second.event)), deps=WorkerDeps(sleep=_sleep)
+    )
+    worker.start()
+    try:
+        worker.submit(first)
+        await asyncio.wait_for(worker.queue.join(), timeout=2)
+        if retry:
+            (retry_task,) = worker_module._retry_tasks
+            ctx.send_result = "$event"
+            release_retry.set()
+            await asyncio.wait_for(retry_task, timeout=2)
+        assert worker.task is not None and not worker.task.done()
+        assert not path.exists()
+        assert (
+            "mindroom.plugins.error_notifier.worker",
+            logging.WARNING,
+            "error-notifier failed to persist open threads: executor submission rejected",
+        ) in caplog.record_tuples
+        worker.submit(second)
+        await asyncio.wait_for(worker.queue.join(), timeout=2)
+        assert not worker_module._retry_tasks
+    finally:
+        worker.cancel()
+        await worker.wait_closed()
+
+    first_delivery = 2 if retry else 1
+    assert len(ctx.sent) == first_delivery + 1
+    store = ThreadStore(tmp_path)
+    for deliveries, record in enumerate((first, second), start=first_delivery):
+        entry = store.get("!ops:localhost", record.fingerprint)
+        assert entry is not None and entry.thread_id == f"$event-{deliveries}"
+
+    # An executor can still pick up its rejected work item after the newer save.
+    saved = path.read_bytes()
+    await asyncio.wait_for(run_in_executor(None, rejected[0]), timeout=2)
+    assert path.read_bytes() == saved
 
 
 @pytest.mark.asyncio
