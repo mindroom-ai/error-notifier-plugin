@@ -4,15 +4,21 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
+import os
+from collections.abc import Callable
+from concurrent.futures import Executor
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from conftest import FakeHookContext, FakeMatrixAdmin, remove_installed_handlers
+from conftest import FakeHookContext, FakeMatrixAdmin, remove_installed_handlers, stall_next_fsync
 from error_notifier_test_import import worker as worker_module
 from error_notifier_test_import.log_handler import install_error_log_handler
 from error_notifier_test_import.models import NotifierSettings, ObservedError
+from error_notifier_test_import.thread_store import ThreadStore
 from error_notifier_test_import.worker import ErrorNotifierWorker, WorkerDeps
 
 
@@ -70,6 +76,193 @@ async def test_open_thread_persists_across_restart_and_deduplicates_error(tmp_pa
     assert len(ctx.sent) == 3
     assert ctx.sent[2]["thread_id"] == "$event-1"
     assert ctx.sent[2]["text"] == "🔁 Recurred — 2026-05-20T22:00:00+00:00\nerror:   503 Service Unavailable"
+
+
+@pytest.mark.asyncio
+async def test_followup_fsync_does_not_block_an_unrelated_task(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    clock = Clock()
+    ctx = _ctx(state_root=tmp_path)
+    worker = ErrorNotifierWorker(
+        ctx, NotifierSettings(rate_limit_seconds=10, extra_events=("test_burst_error",)), deps=WorkerDeps(clock=clock)
+    )
+    await worker._handle_record(_record())
+    clock.now = 10
+    updated = _record(event_dict={"error": "updated"})
+    with stall_next_fsync(monkeypatch) as (started, release):
+
+        async def _unrelated() -> None:
+            await started.wait()
+            assert not release.is_set(), "fsync safety timeout expired before the unrelated task could run"
+            assert not followup.done()
+            release.set()
+
+        followup = asyncio.create_task(worker._handle_record(updated))
+        probe = asyncio.create_task(_unrelated())
+        try:
+            await asyncio.wait_for(probe, timeout=4)
+        finally:
+            release.set()
+            await asyncio.wait_for(followup, timeout=2)
+
+    assert ctx.sent[-1]["thread_id"] == "$event-1"
+
+
+@pytest.mark.asyncio
+async def test_shutdown_drains_ordered_retry_and_worker_saves(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    retry_ready, release_retry, normal_sent = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    ctx = _ctx(state_root=tmp_path)
+    ctx.send_result = None
+    room = "!ops:localhost"
+    retry_record, normal_record = _record(event="retry_probe"), _record(event="normal_probe")
+    retry_key, normal_key = retry_record.fingerprint.canonical(), normal_record.fingerprint.canonical()
+    path = tmp_path / "open_threads.json"
+    writes: list[dict[str, str]] = []
+    original_replace = os.replace
+
+    def _replace(source: str, destination: Path) -> None:
+        original_replace(source, destination)
+        entries = json.loads(path.read_text(encoding="utf-8"))[room]
+        writes.append({key: entry["thread_id"] for key, entry in entries.items()})
+
+    async def _sleep(_seconds: float) -> None:
+        retry_ready.set()
+        await release_retry.wait()
+
+    async def _send(_room: str) -> None:
+        if len(ctx.sent) == 2:
+            normal_sent.set()
+
+    ctx.on_send = _send
+    worker = ErrorNotifierWorker(
+        ctx, NotifierSettings(extra_events=("retry_probe", "normal_probe")), deps=WorkerDeps(sleep=_sleep)
+    )
+    monkeypatch.setattr(os, "replace", _replace)
+    worker.start()
+    try:
+        worker.submit(retry_record)
+        await asyncio.wait_for(retry_ready.wait(), timeout=2)
+        assert not path.exists()  # Initial send returned no event id.
+        with stall_next_fsync(monkeypatch) as (started, release):
+            ctx.send_result = "$event"
+            release_retry.set()
+            await asyncio.wait_for(started.wait(), timeout=2)
+            worker.submit(normal_record)
+            await asyncio.wait_for(normal_sent.wait(), timeout=2)
+            assert not path.exists()
+
+            worker.cancel()
+            closing = asyncio.create_task(worker.wait_closed())
+            await asyncio.sleep(0)
+            closing.cancel()
+            await asyncio.sleep(0)
+            assert not closing.done()
+            closing.cancel()
+            release.set()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(closing, timeout=2)
+
+        assert writes == [{retry_key: "$event-2"}, {retry_key: "$event-2", normal_key: "$event-3"}]
+    finally:
+        worker.cancel()
+        await worker.wait_closed()
+
+
+@pytest.mark.asyncio
+async def test_save_failure_keeps_old_file_and_recovers_without_redelivery(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    ctx = _ctx(state_root=tmp_path)
+    worker = ErrorNotifierWorker(ctx, NotifierSettings(extra_events=("test_burst_error", "other_probe")))
+    await worker._handle_record(_record())
+    path = tmp_path / "open_threads.json"
+    previous = path.read_bytes()
+    other = _record(event="other_probe")
+
+    def _fail_replace(_source: str, _destination: Path) -> None:
+        raise OSError("synthetic disk failure")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "replace", _fail_replace)
+        await worker._handle_record(other)
+    assert (
+        "mindroom.plugins.error_notifier.worker",
+        logging.WARNING,
+        "error-notifier failed to persist open threads: synthetic disk failure",
+    ) in caplog.record_tuples
+    assert path.read_bytes() == previous
+    assert os.listdir(tmp_path) == [path.name]
+    assert len(ctx.sent) == 2 and not worker_module._retry_tasks
+
+    latest = _record(event="test_burst_error", logger="mindroom.ai")
+    await worker._handle_record(latest)
+    recovered = ThreadStore(tmp_path).get("!ops:localhost", other.fingerprint)
+    assert recovered is not None and recovered.thread_id == "$event-2"
+    assert len(ctx.sent) == 3
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("retry", [False, True], ids=["consumer", "retry"])
+async def test_executor_rejection_after_delivery(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, *, retry: bool
+) -> None:
+    ctx = _ctx(state_root=tmp_path)
+    ctx.send_result = None if retry else "$event"
+    first, second = _record(), _record(event="later_probe")
+    path = tmp_path / "open_threads.json"
+    release_retry = asyncio.Event()
+
+    async def _sleep(_seconds: float) -> None:
+        await release_retry.wait()
+
+    loop = asyncio.get_running_loop()
+    run_in_executor = loop.run_in_executor
+    rejected: list[Callable[[], None]] = []
+
+    def _submit(executor: Executor | None, call: Callable[..., None], *args: object) -> asyncio.Future[None]:
+        if not rejected:
+            rejected.append(partial(call, *args))
+            msg = "synthetic executor rejection"
+            raise RuntimeError(msg)
+        return run_in_executor(executor, call, *args)
+
+    monkeypatch.setattr(loop, "run_in_executor", _submit)
+    worker = ErrorNotifierWorker(
+        ctx, NotifierSettings(extra_events=(first.event, second.event)), deps=WorkerDeps(sleep=_sleep)
+    )
+    worker.start()
+    try:
+        worker.submit(first)
+        await asyncio.wait_for(worker.queue.join(), timeout=2)
+        if retry:
+            (retry_task,) = worker_module._retry_tasks
+            ctx.send_result = "$event"
+            release_retry.set()
+            await asyncio.wait_for(retry_task, timeout=2)
+        assert worker.task is not None and not worker.task.done()
+        assert not path.exists()
+        assert (
+            "mindroom.plugins.error_notifier.worker",
+            logging.WARNING,
+            "error-notifier failed to persist open threads: executor submission rejected",
+        ) in caplog.record_tuples
+        worker.submit(second)
+        await asyncio.wait_for(worker.queue.join(), timeout=2)
+        assert not worker_module._retry_tasks
+    finally:
+        worker.cancel()
+        await worker.wait_closed()
+
+    first_delivery = 2 if retry else 1
+    assert len(ctx.sent) == first_delivery + 1
+    store = ThreadStore(tmp_path)
+    for deliveries, record in enumerate((first, second), start=first_delivery):
+        entry = store.get("!ops:localhost", record.fingerprint)
+        assert entry is not None and entry.thread_id == f"$event-{deliveries}"
+
+    # An executor can still pick up its rejected work item after the newer save.
+    saved = path.read_bytes()
+    await asyncio.wait_for(run_in_executor(None, rejected[0]), timeout=2)
+    assert path.read_bytes() == saved
 
 
 @pytest.mark.asyncio

@@ -18,11 +18,11 @@ from .formatter import (
     raw_error_text,
     timestamp_for,
 )
-from .log_handler import installed_sending_var
+from .log_handler import ErrorLogHandler, installed_sending_var
 from .models import ErrorFingerprint, NotifierSettings, ObservedError, ResolvedOpsRoom, non_empty_str
 from .rate_limit import DecisionKind, RateLimiter
 from .rules import action_for, matches
-from .thread_store import CORRELATION_TTL_SECONDS, OpenThread, ThreadStore
+from .thread_store import CORRELATION_TTL_SECONDS, OpenThread, ThreadStore, await_completion
 
 QUEUE_MAX_SIZE = 1000
 THREAD_TAGS_EVENT_TYPE = "com.mindroom.thread.tags"
@@ -62,7 +62,14 @@ class WorkerDeps:
 class ErrorNotifierWorker:
     """Drain observed errors, apply rules and rate limits, and send bundled thread alerts."""
 
-    def __init__(self, ctx: _SendContext, settings: NotifierSettings, *, deps: WorkerDeps | None = None) -> None:
+    def __init__(
+        self,
+        ctx: _SendContext,
+        settings: NotifierSettings,
+        *,
+        deps: WorkerDeps | None = None,
+        previous_store: ThreadStore | None = None,
+    ) -> None:
         self._ctx = ctx
         self._settings = settings
         self._deps = deps or WorkerDeps()
@@ -70,7 +77,8 @@ class ErrorNotifierWorker:
         self._sending = installed_sending_var()
         self._queue: asyncio.Queue[ObservedError] = asyncio.Queue(maxsize=QUEUE_MAX_SIZE)
         self._rate_limiter: RateLimiter[ErrorFingerprint] = RateLimiter(settings.rate_limit_seconds, clock=self._clock)
-        self._thread_store = ThreadStore.from_context(ctx, clock=self._clock)
+        self._thread_store = ThreadStore.from_context(ctx, clock=self._clock, previous=previous_store)
+        self._retry_tasks = _retry_tasks  # Keep this generation's loader-visible tasks for shutdown.
         self._task: asyncio.Task[None] | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
         self._resolved_room: ResolvedOpsRoom | None = None
@@ -134,16 +142,28 @@ class ErrorNotifierWorker:
         """Cancel the worker task and pending retries when running."""
         if self._task is not None and not self._task.done():
             self._task.cancel()
-        for task in list(_retry_tasks):
+        for task in list(self._retry_tasks):
             task.cancel()
 
     async def wait_closed(self) -> None:
-        """Wait for worker and retry tasks to finish."""
-        for task in [t for t in (self._task, *list(_retry_tasks)) if t is not None]:
-            try:
-                await task
-            except asyncio.CancelledError:
-                pass
+        """Wait for worker and retry tasks to finish, draining accepted saves even on cancellation."""
+        worker = self._task
+        try:
+            if worker is not None:
+                await asyncio.wait((worker,))
+            retries = tuple(self._retry_tasks)
+            if retries:
+                await asyncio.wait(retries)
+        except asyncio.CancelledError:
+            self.cancel()
+            tasks = [t for t in (self._task, *self._retry_tasks) if t is not None]
+            await await_completion(asyncio.gather(*tasks, return_exceptions=True))
+            raise
+        finally:
+            await self._thread_store.wait_persisted()
+        for task in (worker, *retries):
+            if task is not None and not task.cancelled():
+                task.result()
 
     async def _run(self) -> None:
         last_sweep = self._clock()
@@ -250,11 +270,11 @@ class ErrorNotifierWorker:
         last_error, seen_at = raw_error_text(record), timestamp_for(record)
         replaced_id = previous_thread[1] if previous_thread is not None else None
 
-        def _on_delivered(event_id: str) -> None:
+        async def _on_delivered(event_id: str) -> None:
             current = self._thread_store.get(room.room_id, fp)
-            if current is None or (replaced_id is not None and current.thread_id == replaced_id):
-                self._thread_store.record(room.room_id, fp, event_id, last_error, seen_at)
             self._record_correlations(room.room_id, record, event_id, fp)
+            if current is None or (replaced_id is not None and current.thread_id == replaced_id):
+                await self._thread_store.record(room.room_id, fp, event_id, last_error, seen_at)
 
         await self._send_text(
             format_alert(
@@ -281,11 +301,11 @@ class ErrorNotifierWorker:
         new_error = raw_error_text(record) if record is not None else None
         seen_at = timestamp_for(record)
 
-        def _on_delivered(_event_id: str) -> None:
+        async def _on_delivered(_event_id: str) -> None:
             current = self._thread_store.get(room.room_id, fp)
             if current is not None and current.thread_id == existing.thread_id:
                 updated_error = new_error if new_error is not None else current.last_error
-                self._thread_store.record(room.room_id, fp, existing.thread_id, updated_error, seen_at)
+                await self._thread_store.record(room.room_id, fp, existing.thread_id, updated_error, seen_at)
 
         await self._send_text(
             format_thread_followup(
@@ -356,21 +376,21 @@ class ErrorNotifierWorker:
         *,
         thread_id: str | None = None,
         room: ResolvedOpsRoom | None = None,
-        on_delivered: Callable[[str], None] | None = None,
+        on_delivered: Callable[[str], Awaitable[None]] | None = None,
     ) -> str | None:
         target = room if room is not None else await self._resolve_ops_room()
         if target is None:
             return None
         handled, event_id = await self._attempt_send(target, body, thread_id)
         if event_id is not None and on_delivered is not None:
-            on_delivered(event_id)
+            await on_delivered(event_id)
         if not handled:
             task = asyncio.create_task(
                 self._retry_send(target, body, thread_id, on_delivered),
                 name="error-notifier-retry",
             )
-            _retry_tasks.add(task)
-            task.add_done_callback(_retry_tasks.discard)
+            self._retry_tasks.add(task)
+            task.add_done_callback(self._retry_tasks.discard)
         return event_id
 
     async def _retry_send(
@@ -378,12 +398,12 @@ class ErrorNotifierWorker:
         room: ResolvedOpsRoom,
         body: str,
         thread_id: str | None,
-        on_delivered: Callable[[str], None] | None,
+        on_delivered: Callable[[str], Awaitable[None]] | None,
     ) -> None:
         await self._deps.sleep(_SEND_RETRY_BACKOFF_SECONDS)
         handled, event_id = await self._attempt_send(room, body, thread_id)
         if event_id is not None and on_delivered is not None:
-            on_delivered(event_id)
+            await on_delivered(event_id)
         if not handled:
             _WARNING_LOGGER.warning("error-notifier send returned no event id for room %s", room.room_id)
 
@@ -454,14 +474,19 @@ def start_worker(
     settings: NotifierSettings,
     *,
     deps: WorkerDeps | None = None,
+    handler: ErrorLogHandler | None = None,
 ) -> ErrorNotifierWorker:
     """Start or reconfigure the module-global worker."""
     global _worker
     if _worker is None:
-        _worker = ErrorNotifierWorker(ctx, settings, deps=deps)
+        previous = handler.worker if handler is not None else None
+        previous_store = previous._thread_store if previous is not None and previous._ctx is ctx else None
+        _worker = ErrorNotifierWorker(ctx, settings, deps=deps, previous_store=previous_store)
     else:
         _worker.update_settings(settings)
     _worker.start()
+    if handler is not None:
+        handler.worker = _worker
     return _worker
 
 

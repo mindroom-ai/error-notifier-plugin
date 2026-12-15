@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import json
 import logging
@@ -9,7 +10,8 @@ import os
 import tempfile
 import time
 from collections.abc import Callable
-from dataclasses import dataclass
+from concurrent.futures import Future
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from .models import ErrorFingerprint, non_empty_str
@@ -39,6 +41,32 @@ class CorrelationEntry:
     expires_at: float
 
 
+type _Rooms = dict[str, dict[str, OpenThread]]
+
+
+@dataclass(slots=True)
+class _StoredThreads:
+    """Loop-owned data shared across worker generations, not the code that saves it."""
+
+    path: Path | None
+    rooms: _Rooms = field(default_factory=dict)
+    pending: asyncio.Future[None] | None = None
+
+
+async def await_completion[T](future: asyncio.Future[T]) -> T:
+    """Defer caller cancellation (including repeated requests) until the operation is done."""
+    try:
+        return await asyncio.shield(future)
+    except asyncio.CancelledError:
+        while not future.done():
+            try:
+                await asyncio.shield(future)
+            except asyncio.CancelledError:
+                continue
+        future.result()
+        raise
+
+
 class ThreadStore:
     """Persist `room_id -> canonical_fingerprint -> OpenThread` and track recent correlations."""
 
@@ -49,18 +77,25 @@ class ThreadStore:
         max_per_room: int = MAX_THREADS_PER_ROOM,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
-        self._path = None if state_root is None else state_root / OPEN_THREADS_FILENAME
+        path = None if state_root is None else state_root / OPEN_THREADS_FILENAME
         self._max_per_room = max(1, max_per_room)
         self._clock = clock
-        self._rooms: dict[str, dict[str, OpenThread]] = {}
         self._correlations: dict[tuple[str, str], CorrelationEntry] = {}
         self._cascade_emits: dict[tuple[str, ErrorFingerprint], float] = {}
-        if self._path is not None:
-            self._load()
+        self._stored = _StoredThreads(path)
+        if path is not None:
+            self._load(path)
 
     @classmethod
-    def from_context(cls, ctx: object, *, clock: Callable[[], float] = time.monotonic) -> ThreadStore:
-        """Build a store using `ctx.state_root` when available, else in-memory."""
+    def from_context(
+        cls, ctx: object, *, clock: Callable[[], float] = time.monotonic, previous: ThreadStore | None = None
+    ) -> ThreadStore:
+        """Reuse the same context's persistent state, or resolve its state root with an in-memory fallback."""
+        if previous is not None and previous._stored.path is not None:
+            # Do not re-access the filesystem through ctx.state_root or load a potentially stale snapshot.
+            store = cls(clock=clock)
+            store._stored = previous._stored
+            return store
         try:
             raw = getattr(ctx, "state_root", None)
         except Exception as exc:
@@ -71,19 +106,24 @@ class ThreadStore:
 
     def get(self, room_id: str, fingerprint: ErrorFingerprint) -> OpenThread | None:
         """Return the open thread recorded for `(room_id, fingerprint)`, if any."""
-        return self._rooms.get(room_id, {}).get(fingerprint.canonical())
+        return self._stored.rooms.get(room_id, {}).get(fingerprint.canonical())
 
-    def record(
+    async def wait_persisted(self) -> None:
+        """Drain all saves accepted so far, including those from a replaced worker."""
+        if (pending := self._stored.pending) is not None:
+            await await_completion(pending)
+
+    async def record(
         self, room_id: str, fingerprint: ErrorFingerprint, thread_id: str, last_error: str | None, last_seen_at: str
     ) -> OpenThread:
         """Record or update the open thread for `(room_id, fingerprint)` and persist."""
-        room_map = self._rooms.setdefault(room_id, {})
+        room_map = self._stored.rooms.setdefault(room_id, {})
         key = fingerprint.canonical()
         room_map.pop(key, None)
         entry = OpenThread(thread_id, last_error, last_seen_at)
         room_map[key] = entry
         self._prune_room(room_map)
-        self._save()
+        await self._persist()
         return entry
 
     def record_correlation(
@@ -150,20 +190,57 @@ class ThreadStore:
         for _, (fp_key, _) in oldest:
             room_map.pop(fp_key, None)
 
-    def _load(self) -> None:
-        assert self._path is not None
-        if not self._path.exists():
+    async def _persist(self) -> None:
+        stored = self._stored
+        if (path := stored.path) is None:
+            return
+        # The maps are detached; their OpenThread values are immutable.
+        snapshot = {room_id: entries.copy() for room_id, entries in stored.rooms.items()}
+        loop = asyncio.get_running_loop()
+        previous = stored.pending
+        stored.pending = saved = loop.create_future()
+        try:
+            # Every accepted snapshot gets its turn, even if its caller is cancelled while queued.
+            try:
+                if previous is not None:
+                    await await_completion(previous)
+            finally:
+                # ThreadPoolExecutor can enqueue the callable and then fail to start a thread.
+                admitted: Future[bool] = Future()
+
+                def _write_if_admitted() -> None:
+                    if admitted.result():
+                        _write_snapshot(path, snapshot)
+
+                writing = None
+                try:
+                    writing = loop.run_in_executor(None, _write_if_admitted)
+                except RuntimeError:
+                    _WARNING_LOGGER.warning(
+                        "error-notifier failed to persist open threads: executor submission rejected"
+                    )
+                finally:
+                    admitted.set_result(writing is not None)
+                if writing is not None:
+                    await await_completion(writing)
+        finally:
+            saved.set_result(None)
+            if stored.pending is saved:
+                stored.pending = None
+
+    def _load(self, path: Path) -> None:
+        if not path.exists():
             return
         try:
-            raw = json.loads(self._path.read_text(encoding="utf-8"))
+            raw = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError, UnicodeDecodeError) as exc:
-            _WARNING_LOGGER.warning("error-notifier failed to load %s; starting fresh: %s", self._path, exc)
+            _WARNING_LOGGER.warning("error-notifier failed to load %s; starting fresh: %s", path, exc)
             return
         if not isinstance(raw, dict):
             _WARNING_LOGGER.warning("error-notifier found invalid %s format; starting fresh", OPEN_THREADS_FILENAME)
             return
 
-        loaded: dict[str, dict[str, OpenThread]] = {}
+        loaded: _Rooms = {}
         corrupt = 0
         for room_id, entries in raw.items():
             if not isinstance(room_id, str) or not isinstance(entries, dict):
@@ -179,34 +256,33 @@ class ThreadStore:
                 self._prune_room(parsed)
                 loaded[room_id] = parsed
         if corrupt:
-            _WARNING_LOGGER.warning("error-notifier skipped %d corrupt entries while loading %s", corrupt, self._path)
-        self._rooms = loaded
+            _WARNING_LOGGER.warning("error-notifier skipped %d corrupt entries while loading %s", corrupt, path)
+        self._stored.rooms = loaded
 
-    def _save(self) -> None:
-        if self._path is None:
-            return
-        payload = {
-            room_id: {
-                k: {"thread_id": e.thread_id, "last_error": e.last_error, "last_seen_at": e.last_seen_at}
-                for k, e in entries.items()
-            }
-            for room_id, entries in self._rooms.items()
+
+def _write_snapshot(path: Path, snapshot: _Rooms) -> None:
+    payload = {
+        room_id: {
+            k: {"thread_id": e.thread_id, "last_error": e.last_error, "last_seen_at": e.last_seen_at}
+            for k, e in entries.items()
         }
+        for room_id, entries in snapshot.items()
+    }
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=".open_threads.", suffix=".tmp")
         try:
-            self._path.parent.mkdir(parents=True, exist_ok=True)
-            fd, tmp_name = tempfile.mkstemp(dir=self._path.parent, prefix=".open_threads.", suffix=".tmp")
-            try:
-                with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                    json.dump(payload, handle, indent=2, sort_keys=True)
-                    handle.flush()
-                    os.fsync(handle.fileno())
-                os.replace(tmp_name, self._path)
-            except BaseException:
-                with contextlib.suppress(OSError):
-                    os.unlink(tmp_name)
-                raise
-        except OSError as exc:
-            _WARNING_LOGGER.warning("error-notifier failed to persist open threads: %s", exc)
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                json.dump(payload, handle, indent=2, sort_keys=True)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(tmp_name, path)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp_name)
+            raise
+    except OSError as exc:
+        _WARNING_LOGGER.warning("error-notifier failed to persist open threads: %s", exc)
 
 
 def _parse_open_thread(item: object) -> OpenThread | None:

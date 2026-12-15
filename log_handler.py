@@ -14,7 +14,7 @@ from collections.abc import Callable
 from contextvars import ContextVar
 from datetime import UTC, datetime
 from types import TracebackType
-from typing import Any
+from typing import TYPE_CHECKING, Any, cast
 
 import structlog
 from mindroom.plugin_api import redact_sensitive_text
@@ -23,6 +23,9 @@ from mindroom.redaction import redact_log_event
 from .formatter import traceback_summary
 from .models import ObservedError
 from .rules import FEEDBACK_LOOP_LOGGER_PREFIX
+
+if TYPE_CHECKING:
+    from .worker import ErrorNotifierWorker
 
 HANDLER_NAME = "mindroom-error-notifier"
 _MAX_EXCEPTION_CHARS = 8192
@@ -49,9 +52,8 @@ _ExcInfo = tuple[type[BaseException], BaseException, TracebackType | None]
 class ErrorLogHandler(logging.Handler):
     """Pass each ERROR record to a callback as a redacted `ObservedError`; never raise into the caller.
 
-    The handler also keeps what the plugin learned at `bot:ready` (the service hook context, the plugin settings,
-    the event loop, and the in-send `ContextVar`), because a plugin hot reload imports fresh modules without
-    firing `bot:ready` again.
+    The handler hands over the service hook context, settings, event loop, in-send `ContextVar`, and last worker,
+    because a plugin hot reload imports fresh modules without firing `bot:ready` again.
     """
 
     def __init__(self, callback: Callable[[ObservedError], None]) -> None:
@@ -62,6 +64,7 @@ class ErrorLogHandler(logging.Handler):
         self.raw_settings: dict[str, Any] = {}
         self.loop: asyncio.AbstractEventLoop | None = None
         self.sending: ContextVar[bool] = _SENDING_ALERT
+        self.worker: ErrorNotifierWorker | None = None
 
     def emit(self, record: logging.LogRecord) -> None:
         """Convert and hand over one record."""
@@ -85,19 +88,37 @@ def install_error_log_handler(callback: Callable[[ObservedError], None]) -> Erro
                 handler.loop = getattr(previous, "loop", None)
             if isinstance(getattr(previous, "sending", None), ContextVar):
                 handler.sending = previous.sending
+            handler.worker = getattr(previous, "worker", None)
             root.removeHandler(previous)
     root.addHandler(handler)
     return handler
 
 
-def installed_sending_var() -> ContextVar[bool]:
-    """Return the active handler's in-send flag, or this module's flag before install."""
+def installed_error_log_handler() -> ErrorLogHandler | None:
+    """Find the active handler by name, including one from a fresh module generation."""
     for handler in logging.getLogger().handlers:
         if handler.get_name() == HANDLER_NAME:
-            sending = getattr(handler, "sending", None)
-            if isinstance(sending, ContextVar):
-                return sending
-    return _SENDING_ALERT
+            return cast("ErrorLogHandler", handler)
+    return None
+
+
+async def close_installed_error_log_handler() -> None:
+    """Stop accepting records and drain the active worker before process shutdown finishes."""
+    handler = installed_error_log_handler()
+    if handler is None:
+        return
+    handler.context = None
+    logging.getLogger().removeHandler(handler)
+    worker, handler.worker = handler.worker, None
+    if worker is not None:
+        worker.cancel()
+        await worker.wait_closed()
+
+
+def installed_sending_var() -> ContextVar[bool]:
+    """Return the active handler's in-send flag, or this module's flag before install."""
+    handler = installed_error_log_handler()
+    return _SENDING_ALERT if handler is None else handler.sending
 
 
 def observed_error_from_record(record: logging.LogRecord) -> ObservedError:

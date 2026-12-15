@@ -104,7 +104,7 @@ If the room cannot be resolved, the plugin logs one warning and drops alerts. A 
 - It sees only errors MindRoom logs; a crash that kills the process before logging sends nothing.
 - Alerts go to a room that a running MindRoom bot can post in.
 - If the homeserver returns no event id, an alert may be retried once after a short delay (a rare duplicate is possible).
-- `mindroom plugins check` warns that the plugin imports MindRoom's redaction helper outside the stable plugin API; re-run it after each upgrade.
+- The plugin uses MindRoom's redaction helper and process shutdown closer outside the stable plugin API; re-run `mindroom plugins check` after each upgrade.
 
 </details>
 
