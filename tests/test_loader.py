@@ -6,6 +6,7 @@ from __future__ import annotations
 import asyncio
 import importlib
 import logging
+import sys
 from pathlib import Path
 
 import pytest
@@ -17,9 +18,15 @@ from error_notifier_test_import import worker as worker_module
 from error_notifier_test_import.log_handler import HANDLER_NAME
 from error_notifier_test_import.models import NotifierSettings, ObservedError
 from error_notifier_test_import.worker import WorkerDeps
+from mindroom import runtime_shutdown
 from mindroom.hooks.decorators import get_hook_metadata, iter_module_hooks
 from mindroom.plugin_api import EVENT_BOT_READY
 from mindroom.tool_system.plugins import _cancel_module_tasks
+
+
+@pytest.fixture(autouse=True)
+def _isolate_process_closers(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(runtime_shutdown, "_PROCESS_SHUTDOWN_CLOSERS", [])
 
 
 def test_importing_hooks_buffers_errors_until_the_worker_starts() -> None:
@@ -167,6 +174,98 @@ async def test_hot_reload_during_save_uses_accepted_state_and_preserves_disk_ord
         if worker is not None:
             await worker.wait_closed()
         remove_installed_handlers()
+
+
+@pytest.mark.asyncio
+async def test_process_shutdown_drains_save_from_reloaded_plugin(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    worker_module.cancel_worker()
+    module = importlib.reload(hooks)
+    ctx = FakeHookContext(
+        state_root=tmp_path, settings={"ops_room": "!ops:localhost", "extra_events": ["shutdown_probe"]}
+    )
+    await module.handle_bot_ready(ctx)
+    old = worker_module.current_worker()
+    assert old is not None
+    _cancel_module_tasks((worker_module,))
+    await old.wait_closed()
+
+    # Use fresh module globals so the registered closer cannot just look up the original generation's worker.
+    for replaced in (hooks, worker_module, log_handler_module):
+        package_name, _, attr = replaced.__name__.rpartition(".")
+        monkeypatch.delattr(sys.modules[package_name], attr)
+        monkeypatch.delitem(sys.modules, replaced.__name__)
+    importlib.import_module(hooks.__name__)
+    fresh_worker = importlib.import_module(worker_module.__name__)
+    path = tmp_path / thread_store_module.OPEN_THREADS_FILENAME
+    try:
+        with stall_next_fsync(monkeypatch) as (started, release):
+            logging.getLogger("mindroom.orchestrator").error("shutdown_probe")
+            await asyncio.wait_for(started.wait(), timeout=2)
+            worker = fresh_worker.current_worker()
+            assert worker is not None and worker.task is not None
+
+            # MindRoom awaits these closers before returning from the runtime and releasing runtime.lock.
+            shutdown = asyncio.create_task(runtime_shutdown.run_process_shutdown_closers())
+            try:
+                await asyncio.sleep(0)
+                assert not shutdown.done(), "runtime shutdown returned before the accepted write finished"
+                assert not release.is_set() and not path.exists()
+            finally:
+                release.set()
+                await asyncio.wait_for(shutdown, timeout=2)
+
+        assert worker.task.cancelled()
+        record = ObservedError(logger="mindroom.orchestrator", level="error", event="shutdown_probe", timestamp=None)
+        saved = thread_store_module.ThreadStore(tmp_path).get("!ops:localhost", record.fingerprint)
+        assert saved is not None and saved.thread_id == "$event-1"
+    finally:
+        worker_module.cancel_worker()
+        worker = fresh_worker.current_worker()
+        fresh_worker.cancel_worker()
+        if worker is not None:
+            await worker.wait_closed()
+        remove_installed_handlers()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancel_waiter", [False, True], ids=["ordinary", "cancelled"])
+async def test_replacement_close_drains_inherited_save(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cancel_waiter: bool
+) -> None:
+    ctx = FakeHookContext(state_root=tmp_path)
+    settings = NotifierSettings(ops_room="!ops:localhost", extra_events=("close_probe",))
+    record = ObservedError(logger="mindroom.orchestrator", level="error", event="close_probe", timestamp=None)
+    old = worker_module.ErrorNotifierWorker(ctx, settings)
+    old.start()
+    try:
+        with stall_next_fsync(monkeypatch) as (started, release):
+            old.submit(record)
+            await asyncio.wait_for(started.wait(), timeout=2)
+            _cancel_module_tasks((worker_module,))
+            replacement = worker_module.ErrorNotifierWorker(ctx, settings, previous_store=old._thread_store)
+            closing = asyncio.create_task(replacement.wait_closed())
+            try:
+                await asyncio.sleep(0)
+                if cancel_waiter:
+                    closing.cancel()
+                    await asyncio.sleep(0)
+                assert not release.is_set()
+                assert not closing.done(), "replacement closed before its inherited save finished"
+            finally:
+                release.set()
+                [result] = await asyncio.wait_for(asyncio.gather(closing, return_exceptions=True), timeout=2)
+
+        if cancel_waiter:
+            assert isinstance(result, asyncio.CancelledError)
+        else:
+            assert result is None
+        saved = thread_store_module.ThreadStore(tmp_path).get("!ops:localhost", record.fingerprint)
+        assert saved is not None and saved.thread_id == "$event-1"
+    finally:
+        old.cancel()
+        await old.wait_closed()
 
 
 @pytest.mark.asyncio

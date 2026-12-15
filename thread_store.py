@@ -127,6 +127,11 @@ class ThreadStore:
         """Return the open thread recorded for `(room_id, fingerprint)`, if any."""
         return self._stored.rooms.get(room_id, {}).get(fingerprint.canonical())
 
+    async def wait_persisted(self) -> None:
+        """Drain all saves accepted so far, including those from a replaced worker."""
+        if (pending := self._stored.pending) is not None:
+            await await_completion(pending)
+
     async def record(
         self, room_id: str, fingerprint: ErrorFingerprint, thread_id: str, last_error: str | None, last_seen_at: str
     ) -> OpenThread:

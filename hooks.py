@@ -9,8 +9,9 @@ from collections import deque
 
 import structlog
 from mindroom.plugin_api import EVENT_BOT_READY, AgentLifecycleContext, hook
+from mindroom.runtime_shutdown import close_at_process_shutdown
 
-from .log_handler import install_error_log_handler
+from .log_handler import close_installed_error_log_handler, install_error_log_handler, installed_error_log_handler
 from .models import ObservedError
 from .rules import settings_from_mapping
 from .worker import ErrorNotifierWorker, enqueue_record, start_worker
@@ -32,6 +33,9 @@ def _observer(observed: ObservedError) -> None:
 
 
 def _start(ctx: object, raw_settings: dict[str, object]) -> ErrorNotifierWorker:
+    if _handler is not None and _handler.worker is None:
+        # MindRoom awaits this before releasing runtime.lock, unlike task cancellation or the bounded lifespan stop.
+        close_at_process_shutdown(close_installed_error_log_handler)
     worker = start_worker(ctx, settings_from_mapping(raw_settings), handler=_handler)
     buffered = len(_buffer)
     while _buffer:
@@ -41,7 +45,7 @@ def _start(ctx: object, raw_settings: dict[str, object]) -> ErrorNotifierWorker:
 
 
 def _resume_worker() -> None:
-    if _handler is not None and _handler.context is not None:
+    if _handler is not None and _handler.context is not None and _handler is installed_error_log_handler():
         _start(_handler.context, _handler.raw_settings)
 
 

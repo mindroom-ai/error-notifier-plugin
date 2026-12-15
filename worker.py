@@ -159,6 +159,8 @@ class ErrorNotifierWorker:
             tasks = [t for t in (self._task, *self._retry_tasks) if t is not None]
             await await_completion(asyncio.gather(*tasks, return_exceptions=True))
             raise
+        finally:
+            await self._thread_store.wait_persisted()
         for task in (worker, *retries):
             if task is not None and not task.cancelled():
                 task.result()
@@ -477,13 +479,14 @@ def start_worker(
     """Start or reconfigure the module-global worker."""
     global _worker
     if _worker is None:
-        previous = handler.thread_store if handler is not None else None
-        _worker = ErrorNotifierWorker(ctx, settings, deps=deps, previous_store=previous)
-        if handler is not None:
-            handler.thread_store = _worker._thread_store
+        previous = handler.worker if handler is not None else None
+        previous_store = previous._thread_store if previous is not None else None
+        _worker = ErrorNotifierWorker(ctx, settings, deps=deps, previous_store=previous_store)
     else:
         _worker.update_settings(settings)
     _worker.start()
+    if handler is not None:
+        handler.worker = _worker
     return _worker
 
 
