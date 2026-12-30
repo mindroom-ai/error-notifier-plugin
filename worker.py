@@ -427,7 +427,15 @@ class ErrorNotifierWorker:
             return None
 
         self._resolution_attempted = True
-        resolved = await resolve_ops_room(self._ctx, self._settings)
+        try:
+            resolved = await resolve_ops_room(self._ctx, self._settings)
+        except Exception:
+            # Only a completed lookup can be cached; the next matching record can resolve again.
+            self._resolution_attempted = False
+            if not self._resolution_warning_emitted:
+                _WARNING_LOGGER.warning("error-notifier failed to look up ops room alias")
+                self._resolution_warning_emitted = True
+            return None
         if resolved is None:
             if not self._resolution_warning_emitted:
                 _WARNING_LOGGER.warning("error-notifier ops room could not be resolved: %s", self._settings.ops_room)

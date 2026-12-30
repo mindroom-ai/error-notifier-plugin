@@ -94,7 +94,11 @@ A plain stdlib record is keyed by its unformatted message, so `sync failed: %s` 
 7. Different fingerprints sharing a `correlation_id` within 60 seconds (or the same `(room_id, thread_id)` within 5 seconds when `correlation_id` is absent) are still rate-limited and posted as `🔗 Related error (same turn)` replies inside the primary open thread without taking over their own root mapping.
 8. The `action:` line comes from a small table of known events and error texts (startup, agent start, config update, provisioning, plugin activation, model keys).
 
-If the room cannot be resolved, the plugin logs one warning and drops alerts. A plugin reload retries the same destination on the next alert, but applying changed plugin settings requires restarting MindRoom. Tracebacks are omitted unless `include_stack_traces` is enabled, in which case they are included in a collapsed `<details>` block.
+If the alias lookup fails, the plugin logs at most one warning for the destination.
+A failed request drops the current alert and lets the next matching alert look up the alias again.
+If the lookup returns no room, the plugin stops looking up that destination until reload.
+Applying changed plugin settings requires restarting MindRoom.
+Tracebacks are omitted unless `include_stack_traces` is enabled, in which case they are included in a collapsed `<details>` block.
 
 </details>
 
