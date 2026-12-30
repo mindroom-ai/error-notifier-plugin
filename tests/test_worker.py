@@ -249,13 +249,88 @@ async def test_sender_raises_logs_warning(caplog: pytest.LogCaptureFixture) -> N
 @pytest.mark.asyncio
 async def test_unresolved_ops_room_warns_once_and_noops(caplog: pytest.LogCaptureFixture) -> None:
     ctx = _ctx(room_id=None)
+    assert ctx.matrix_admin is not None
     worker = ErrorNotifierWorker(ctx, NotifierSettings(extra_events=("test_burst_error",)))
 
     await worker._handle_record(_record())
     await worker._handle_record(_record(event="second_event"))
 
+    assert ctx.matrix_admin.calls == ["#ops:localhost"]
     assert ctx.sent == []
     assert caplog.text.count("ops room could not be resolved") == 1
+
+
+@pytest.mark.asyncio
+async def test_alias_lookup_error_does_not_stop_queue_drain(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    alias = "#ops:localhost:8448"
+    admin = FakeMatrixAdmin({alias: "!ops:localhost:8448"})
+    ctx = FakeHookContext(matrix_admin=admin, matrix_user_id="@router:localhost:8448")
+    resolve_alias = admin.resolve_alias
+
+    async def _temporary_failure(alias: str) -> str | None:
+        room_id = await resolve_alias(alias)
+        if len(admin.calls) <= 2:
+            raise TimeoutError("invented lookup exception detail")
+        return room_id
+
+    monkeypatch.setattr(admin, "resolve_alias", _temporary_failure)
+    worker = ErrorNotifierWorker(ctx, NotifierSettings())
+    worker.start()
+    task = worker.task
+    try:
+        for attempts in (1, 2):
+            assert worker.submit(_record(event="undelivered"))
+            await asyncio.wait_for(worker.queue.join(), timeout=1)
+            assert task is not None and not task.done()
+            assert admin.calls == [alias] * attempts
+            assert ctx.sent == []
+
+        assert worker.submit(_record(event="delivered"))
+        assert worker.submit(_record(event="cached"))
+        await asyncio.wait_for(worker.queue.join(), timeout=1)
+
+        assert admin.calls == [alias] * 3
+        assert [item["room_id"] for item in ctx.sent] == ["!ops:localhost:8448"] * 2
+        assert "delivered" in ctx.sent[0]["text"] and "undelivered" not in ctx.sent[0]["text"]
+        assert "cached" in ctx.sent[1]["text"]
+        warnings = [record for record in caplog.records if record.name == "mindroom.plugins.error_notifier.worker"]
+        (warning,) = warnings
+        assert warning.levelno == logging.WARNING
+        assert warning.getMessage() == "error-notifier failed to look up ops room alias"
+        assert warning.exc_info is None
+    finally:
+        worker.cancel()
+        await asyncio.wait_for(worker.wait_closed(), timeout=1)
+
+
+@pytest.mark.asyncio
+async def test_cancel_while_resolving_alias(monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture) -> None:
+    started = asyncio.Event()
+    admin = FakeMatrixAdmin()
+
+    async def _pause_lookup(_alias: str) -> str | None:
+        started.set()
+        await asyncio.Event().wait()
+        return None
+
+    monkeypatch.setattr(admin, "resolve_alias", _pause_lookup)
+    ctx = FakeHookContext(matrix_admin=admin)
+    worker = ErrorNotifierWorker(ctx, NotifierSettings())
+    worker.start()
+    try:
+        assert worker.submit(_record())
+        await asyncio.wait_for(started.wait(), timeout=1)
+    finally:
+        worker.cancel()
+        await asyncio.wait_for(worker.wait_closed(), timeout=1)
+
+    await asyncio.wait_for(worker.queue.join(), timeout=1)
+    assert worker.task is not None and worker.task.cancelled()
+    assert ctx.sent == []
+    assert not caplog.records
 
 
 def test_submit_queue_full_logs_warning(caplog: pytest.LogCaptureFixture) -> None:
@@ -352,17 +427,37 @@ async def test_wait_closed_without_task_is_noop() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("server_name", ["localhost:8448", "[::1]:8448"])
+async def test_resolve_ops_room_preserves_server_name(server_name: str) -> None:
+    alias = f"#ops:{server_name}"
+    admin = FakeMatrixAdmin({alias: "!ops"})
+    ctx = FakeHookContext(matrix_admin=admin, matrix_user_id=f"@router:{server_name}")
+
+    resolved = await resolve_ops_room(ctx, NotifierSettings(ops_room="ops"))
+
+    assert admin.calls == [alias]
+    assert resolved is not None
+    assert resolved.room_id == "!ops"
+    assert resolved.label == alias
+
+
+@pytest.mark.asyncio
 async def test_resolve_ops_room_failure_modes_and_aliases() -> None:
     assert await resolve_ops_room(_ctx(), NotifierSettings(ops_room="")) is None
     assert await resolve_ops_room(FakeHookContext(matrix_admin=None), NotifierSettings()) is None
-    bad_user = FakeHookContext(matrix_admin=FakeMatrixAdmin(), matrix_user_id="@bad")
-    assert await resolve_ops_room(bad_user, NotifierSettings()) is None
+    alias = "#ops:remote.example:8448"
+    admin = FakeMatrixAdmin({alias: "!ops"})
+    for matrix_user_id in ("@bad", "@bad:"):
+        bad_user = FakeHookContext(matrix_admin=admin, matrix_user_id=matrix_user_id)
+        assert await resolve_ops_room(bad_user, NotifierSettings()) is None
+    assert admin.calls == []
 
-    admin = FakeMatrixAdmin({"#ops:localhost": "!ops"})
-    resolved = await resolve_ops_room(FakeHookContext(matrix_admin=admin), NotifierSettings(ops_room="#ops:localhost"))
+    resolved = await resolve_ops_room(FakeHookContext(matrix_admin=admin), NotifierSettings(ops_room=alias))
 
+    assert admin.calls == [alias]
     assert resolved is not None
     assert resolved.room_id == "!ops"
+    assert resolved.label == alias
 
 
 @pytest.mark.asyncio
