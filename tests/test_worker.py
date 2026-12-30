@@ -352,17 +352,37 @@ async def test_wait_closed_without_task_is_noop() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("server_name", ["localhost:8448", "[::1]:8448"])
+async def test_resolve_ops_room_preserves_server_name(server_name: str) -> None:
+    alias = f"#ops:{server_name}"
+    admin = FakeMatrixAdmin({alias: "!ops"})
+    ctx = FakeHookContext(matrix_admin=admin, matrix_user_id=f"@router:{server_name}")
+
+    resolved = await resolve_ops_room(ctx, NotifierSettings(ops_room="ops"))
+
+    assert admin.calls == [alias]
+    assert resolved is not None
+    assert resolved.room_id == "!ops"
+    assert resolved.label == alias
+
+
+@pytest.mark.asyncio
 async def test_resolve_ops_room_failure_modes_and_aliases() -> None:
     assert await resolve_ops_room(_ctx(), NotifierSettings(ops_room="")) is None
     assert await resolve_ops_room(FakeHookContext(matrix_admin=None), NotifierSettings()) is None
-    bad_user = FakeHookContext(matrix_admin=FakeMatrixAdmin(), matrix_user_id="@bad")
-    assert await resolve_ops_room(bad_user, NotifierSettings()) is None
+    alias = "#ops:remote.example:8448"
+    admin = FakeMatrixAdmin({alias: "!ops"})
+    for matrix_user_id in ("@bad", "@bad:"):
+        bad_user = FakeHookContext(matrix_admin=admin, matrix_user_id=matrix_user_id)
+        assert await resolve_ops_room(bad_user, NotifierSettings()) is None
+    assert admin.calls == []
 
-    admin = FakeMatrixAdmin({"#ops:localhost": "!ops"})
-    resolved = await resolve_ops_room(FakeHookContext(matrix_admin=admin), NotifierSettings(ops_room="#ops:localhost"))
+    resolved = await resolve_ops_room(FakeHookContext(matrix_admin=admin), NotifierSettings(ops_room=alias))
 
+    assert admin.calls == [alias]
     assert resolved is not None
     assert resolved.room_id == "!ops"
+    assert resolved.label == alias
 
 
 @pytest.mark.asyncio

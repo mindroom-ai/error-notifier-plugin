@@ -529,8 +529,6 @@ async def resolve_ops_room(ctx: _SendContext, settings: NotifierSettings) -> Res
 
 
 def _alias_from_localpart(ctx: _SendContext, localpart: str) -> str | None:
-    matrix_user_id = ctx.matrix_user_id
-    if ":" not in matrix_user_id:
-        return None
-    server_name = matrix_user_id.rsplit(":", maxsplit=1)[1]
+    # Only the first colon separates the localpart; the server name can contain colons.
+    _, _, server_name = ctx.matrix_user_id.partition(":")
     return f"#{localpart}:{server_name}" if server_name else None
