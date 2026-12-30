@@ -95,8 +95,8 @@ A plain stdlib record is keyed by its unformatted message, so `sync failed: %s` 
 8. The `action:` line comes from a small table of known events and error texts (startup, agent start, config update, provisioning, plugin activation, model keys).
 
 If the alias lookup fails, the plugin logs at most one warning for the destination.
-A failed request drops the current alert and lets the next matching alert look up the alias again.
-If the lookup returns no room, the plugin stops looking up that destination until reload.
+If the alias lookup raises an exception, the plugin drops the current alert and looks up the alias again only when another matching alert arrives.
+If the lookup returns no room, as it does for Matrix error responses, the plugin stops looking up that destination until reload.
 Applying changed plugin settings requires restarting MindRoom.
 Tracebacks are omitted unless `include_stack_traces` is enabled, in which case they are included in a collapsed `<details>` block.
 
